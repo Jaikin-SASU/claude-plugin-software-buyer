@@ -1,7 +1,11 @@
 import { createMcpHandler } from "agents/mcp";
 import datasetJson from "./data/dataset.json";
 import type { Dataset } from "./lib/types.js";
-import { decideRoute } from "./lib/route.js";
+import {
+  decideRoute,
+  enforceBodyLimit,
+  withSecurityHeaders,
+} from "./lib/route.js";
 import { buildServer } from "./server.js";
 
 const dataset = datasetJson as Dataset;
@@ -13,12 +17,18 @@ export default {
       return decision.response;
     }
 
+    const checked = await enforceBodyLimit(request);
+    if (!checked.ok) {
+      return checked.response;
+    }
+
     // Fresh server per request (stateless). createMcpHandler exists on agents/mcp
     // and routes SDK v1 servers through the WorkerTransport lane.
-    return createMcpHandler(buildServer(dataset), { route: "/mcp" })(
-      request,
+    const response = await createMcpHandler(buildServer(dataset), { route: "/mcp" })(
+      checked.request,
       env,
       ctx,
     );
+    return withSecurityHeaders(response);
   },
 } satisfies ExportedHandler;

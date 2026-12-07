@@ -43,24 +43,118 @@ function acceptsEventStream(accept: string | null): boolean {
   return (accept ?? "").toLowerCase().includes("text/event-stream");
 }
 
-function landingResponse(): Response {
-  return new Response(LANDING_HTML, {
-    status: 200,
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "x-content-type-options": "nosniff",
-      // Same URL serves MCP clients: never let a shared cache store the HTML.
-      "cache-control": "no-store",
-      vary: "Accept",
-    },
+export const MAX_BODY_BYTES = 32 * 1024;
+
+const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["strict-transport-security", "max-age=63072000; includeSubDomains"],
+  ["x-content-type-options", "nosniff"],
+  ["x-frame-options", "DENY"],
+  ["referrer-policy", "no-referrer"],
+  ["permissions-policy", "camera=(), microphone=(), geolocation=()"],
+  [
+    "content-security-policy",
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  ],
+];
+
+export function withSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of SECURITY_HEADERS) {
+    if (!headers.has(key)) headers.set(key, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
   });
 }
 
+function payloadTooLarge(): Response {
+  return withSecurityHeaders(
+    new Response("Payload Too Large", {
+      status: 413,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    }),
+  );
+}
+
+export async function enforceBodyLimit(
+  request: Request,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<{ ok: true; request: Request } | { ok: false; response: Response }> {
+  const rawLength = request.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsed = Number(rawLength);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > maxBytes) {
+      return { ok: false, response: payloadTooLarge() };
+    }
+  }
+
+  if (
+    request.method === "GET" ||
+    request.method === "HEAD" ||
+    request.method === "OPTIONS" ||
+    !request.body
+  ) {
+    return { ok: true, request };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, response: payloadTooLarge() };
+    }
+    chunks.push(value);
+  }
+
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    ok: true,
+    request: new Request(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body,
+    }),
+  };
+}
+
+function landingResponse(): Response {
+  return withSecurityHeaders(
+    new Response(LANDING_HTML, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        // Same URL serves MCP clients: never let a shared cache store the HTML.
+        "cache-control": "no-store",
+        vary: "Accept",
+      },
+    }),
+  );
+}
+
 function homeResponse(): Response {
-  return new Response(HOME, {
-    status: 200,
-    headers: { "content-type": "text/plain; charset=utf-8" },
-  });
+  return withSecurityHeaders(
+    new Response(HOME, {
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    }),
+  );
 }
 
 /**
@@ -70,12 +164,12 @@ function homeResponse(): Response {
 export function decideRoute(request: Request): RouteDecision {
   const url = new URL(request.url);
 
-  if (request.method === "GET" && url.pathname === "/") {
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/") {
     return { kind: "static", response: homeResponse() };
   }
 
   if (
-    request.method === "GET" &&
+    (request.method === "GET" || request.method === "HEAD") &&
     url.pathname === "/mcp" &&
     !acceptsEventStream(request.headers.get("accept"))
   ) {
